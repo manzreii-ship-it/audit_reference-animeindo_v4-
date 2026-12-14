@@ -1,0 +1,1457 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid is string && request.auth.uid.size() > 0;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function hasActiveAdminDoc() {
+      return exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+             get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('active', true) == true;
+    }
+
+    function hasActiveAdminClaim() {
+      return request.auth.token.get('admin', false) == true &&
+             (!exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+              get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('active', true) == true);
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (hasActiveAdminDoc() || hasActiveAdminClaim());
+    }
+
+    function reqAccessCode(d) {
+      return (d.get('blocked', false) == true ||
+              d.get('status', '') in ['REJECTED', 'BLOCKED'] ||
+              (d.get('status', '') == 'APPROVED' && d.get('canLogin', true) == false)) ? 0
+        : (d.get('status', '') == 'APPROVED' ? 2 : 1);
+    }
+
+    function usrAccessCode(d) {
+      return (d.get('blocked', false) == true ||
+              d.get('status', '') in ['REJECTED', 'BLOCKED'] ||
+              (d.get('status', '') == 'APPROVED' && d.get('canLogin', true) == false)) ? 0
+        : ((d.get('status', '') == 'APPROVED' && d.get('canLogin', false) == true) ? 2 : 1);
+    }
+
+    function combineAccessCodes(reqCode, usrCode) {
+      return reqCode > 0 && usrCode > 0 && (reqCode == 2 || usrCode == 2);
+    }
+
+    function isAccountNotBlocked(userId) {
+      return (
+               !exists(/databases/$(database)/documents/account_requests/$(userId)) ||
+               reqAccessCode(get(/databases/$(database)/documents/account_requests/$(userId)).data) > 0
+             ) && (
+               !exists(/databases/$(database)/documents/users/$(userId)) ||
+               usrAccessCode(get(/databases/$(database)/documents/users/$(userId)).data) > 0
+             );
+    }
+
+    function isApprovedAccount(userId) {
+      return combineAccessCodes(
+        exists(/databases/$(database)/documents/account_requests/$(userId))
+          ? reqAccessCode(get(/databases/$(database)/documents/account_requests/$(userId)).data)
+          : 1,
+        exists(/databases/$(database)/documents/users/$(userId))
+          ? usrAccessCode(get(/databases/$(database)/documents/users/$(userId)).data)
+          : 1
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidOptionalUrl(data, fieldName) {
+      return !(fieldName in data) ||
+             data[fieldName] == null ||
+             (data[fieldName] is string && data[fieldName].size() <= 800 && data[fieldName].matches('^https?://.*'));
+    }
+
+    function isValidPhotoUrlValue(val) {
+      return val == null ||
+             (
+               val is string &&
+               (
+                 (
+                   val.size() <= 1200 &&
+                   (
+                     val.matches('^https?://.*') ||
+                     val.matches('^preset://[a-zA-Z0-9_\\-]+$')
+                   )
+                 ) || (
+                   val.size() <= 80000 &&
+                   val.matches('^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$')
+                 )
+               )
+             );
+    }
+
+    function isValidOptionalPhotoUrl(data, fieldName) {
+      return !(fieldName in data) || isValidPhotoUrlValue(data[fieldName]);
+    }
+
+    function isValidAvatarPhotoUrl(data) {
+      return !('photoUrl' in data) || isValidPhotoUrlValue(data.photoUrl);
+    }
+
+    function isValidXpLevelMath(xp, level) {
+      return xp is int &&
+             level is int &&
+             xp >= 0 &&
+             xp <= 10000000 &&
+             level >= 1 &&
+             level <= 500 &&
+             xp >= (50 * (level - 1) * level) &&
+             xp < (50 * level * (level + 1));
+    }
+
+    function isValidXpProgressUpdate(newData, oldData) {
+      return !newData.diff(oldData).affectedKeys().hasAny([
+        'xp', 'level', 'dailyXpDate', 'dailyXpEarned', 'lastXpAwardAt'
+      ]) || (
+        isValidXpLevelMath(newData.get('xp', 0), newData.get('level', 1)) &&
+        newData.get('xp', 0) >= oldData.get('xp', 0) &&
+        newData.get('xp', 0) <= oldData.get('xp', 0) + 50 &&
+        (
+          newData.get('xp', 0) == oldData.get('xp', 0) || (
+            newData.get('dailyXpDate', '') is string &&
+            newData.get('dailyXpDate', '').matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+            newData.get('dailyXpEarned', 0) is int &&
+            newData.get('dailyXpEarned', 0) >= 0 &&
+            newData.get('dailyXpEarned', 0) <= 300 &&
+            (
+              (
+                newData.get('dailyXpDate', '') == oldData.get('dailyXpDate', '') &&
+                newData.get('dailyXpEarned', 0) == oldData.get('dailyXpEarned', 0) + (newData.get('xp', 0) - oldData.get('xp', 0))
+              ) || (
+                newData.get('dailyXpDate', '') != oldData.get('dailyXpDate', '') &&
+                newData.get('dailyXpEarned', 0) == (newData.get('xp', 0) - oldData.get('xp', 0))
+              )
+            ) &&
+            ('lastXpAwardAt' in newData) &&
+            newData.lastXpAwardAt is timestamp &&
+            newData.lastXpAwardAt <= request.time &&
+            (
+              !('lastXpAwardAt' in oldData) ||
+              oldData.lastXpAwardAt == null ||
+              newData.lastXpAwardAt >= oldData.lastXpAwardAt + duration.value(10, 's')
+            )
+          )
+        )
+      );
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.displayName is string &&
+             data.displayName.size() >= 1 &&
+             data.displayName.size() <= 100 &&
+             isValidAvatarPhotoUrl(data) &&
+             (!('preferredAccent' in data) || data.preferredAccent == null || data.preferredAccent in ['cyan', 'green', 'purple', 'yellow', 'pink']);
+    }
+
+    function isValidUserProfileUpdate(data, oldData, userId) {
+      return (!('userId' in oldData) || (data.userId is string && data.userId == oldData.userId && data.userId == userId)) &&
+             (
+               (!('displayName' in oldData) && !('displayName' in data)) ||
+               (('displayName' in data) && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100)
+             ) &&
+             (!('displayNameLower' in data) || data.displayNameLower == null || (data.displayNameLower is string && data.displayNameLower.size() >= 1 && data.displayNameLower.size() <= 100 && (!('displayName' in data) || data.displayNameLower == data.displayName.lower()))) &&
+             (!('accountId' in data) || data.accountId == null || (data.accountId is string && data.accountId.matches('^animeindo_[a-z0-9]{4,16}$'))) &&
+             (!('accountId' in oldData) || oldData.accountId == null || data.get('accountId', null) == oldData.accountId) &&
+             isValidAvatarPhotoUrl(data) &&
+             (!('preferredAccent' in data) || data.preferredAccent == null || data.preferredAccent in ['cyan', 'green', 'purple', 'yellow', 'pink']) &&
+             (!('bio' in data) || data.bio == null || (data.bio is string && data.bio.size() <= 220)) &&
+             (!('location' in data) || data.location == null || (data.location is string && data.location.size() <= 80)) &&
+             (!('socialLink' in data) || data.socialLink == null || (data.socialLink is string && data.socialLink.size() <= 200)) &&
+             (!('onlineStatus' in data) || data.onlineStatus == null || data.onlineStatus in ['ONLINE', 'OFFLINE']) &&
+             (!('lastSeenAt' in data) || data.lastSeenAt == null || (data.lastSeenAt is timestamp && data.lastSeenAt <= request.time)) &&
+             (!('nobarCount' in data) || data.nobarCount == null || (data.nobarCount is int && data.nobarCount >= 0 && data.nobarCount <= 100000)) &&
+             (!('friendCount' in data) || data.friendCount == null || (data.friendCount is int && data.friendCount >= 0 && data.friendCount <= 100000)) &&
+             (!('bookmarkCount' in data) || data.bookmarkCount == null || (data.bookmarkCount is int && data.bookmarkCount >= 0 && data.bookmarkCount <= 100000)) &&
+             (!('historyCount' in data) || data.historyCount == null || (data.historyCount is int && data.historyCount >= 0 && data.historyCount <= 100000)) &&
+             isValidXpProgressUpdate(data, oldData);
+    }
+
+    function isValidPublicProfileCommon(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.accountId is string &&
+             data.accountId.matches('^animeindo_[a-z0-9]{4,16}$') &&
+             data.username is string && data.username.size() >= 3 && data.username.size() <= 24 &&
+             data.usernameLower is string && data.usernameLower == data.username.lower() &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+             data.displayNameLower is string && data.displayNameLower == data.displayName.lower() &&
+             isValidAvatarPhotoUrl(data) &&
+             (!('bio' in data) || data.bio == null || (data.bio is string && data.bio.size() <= 220)) &&
+             (!('location' in data) || data.location == null || (data.location is string && data.location.size() <= 80)) &&
+             (!('socialLink' in data) || data.socialLink == null || (data.socialLink is string && data.socialLink.size() <= 200)) &&
+             isValidXpLevelMath(data.xp, data.level) &&
+             (!('nobarCount' in data) || (data.nobarCount is int && data.nobarCount >= 0 && data.nobarCount <= 100000)) &&
+             (!('friendCount' in data) || (data.friendCount is int && data.friendCount >= 0 && data.friendCount <= 100000)) &&
+             (!('bookmarkCount' in data) || (data.bookmarkCount is int && data.bookmarkCount >= 0 && data.bookmarkCount <= 100000)) &&
+             (!('historyCount' in data) || (data.historyCount is int && data.historyCount >= 0 && data.historyCount <= 100000)) &&
+             (!('premiumLabel' in data) || data.premiumLabel == null || (data.premiumLabel is string && data.premiumLabel.size() <= 40)) &&
+             (!('onlineStatus' in data) || data.onlineStatus in ['ONLINE', 'OFFLINE']) &&
+             (!('lastSeenAt' in data) || (data.lastSeenAt is timestamp && data.lastSeenAt <= request.time)) &&
+             (!('joinedAtMs' in data) || (data.joinedAtMs is int && data.joinedAtMs >= 0));
+    }
+
+    function isValidAnimeSaveRecord(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.animeId is string && data.animeId.size() >= 1 && data.animeId.size() <= 300 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 300 &&
+             data.posterResName is string && data.posterResName.size() <= 150 &&
+             isValidOptionalUrl(data, 'posterUrl') &&
+             data.sourceSlug is string && data.sourceSlug.size() >= 1 && data.sourceSlug.size() <= 40 &&
+             (data.rating is int || data.rating is float) && data.rating >= 0.0 && data.rating <= 10.0 &&
+             data.totalEpisodes is int && data.totalEpisodes >= 0 && data.totalEpisodes <= 100000 &&
+             data.addedAtMs is int && data.addedAtMs >= 0;
+    }
+
+    function isValidWatchHistory(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.animeId is string && data.animeId.size() >= 1 && data.animeId.size() <= 300 &&
+             data.animeTitle is string && data.animeTitle.size() >= 1 && data.animeTitle.size() <= 300 &&
+             data.posterResName is string && data.posterResName.size() <= 150 &&
+             isValidOptionalUrl(data, 'posterUrl') &&
+             data.sourceSlug is string && data.sourceSlug.size() >= 1 && data.sourceSlug.size() <= 40 &&
+             data.episodeId is string && data.episodeId.size() >= 1 && data.episodeId.size() <= 350 &&
+             data.episodeNumber is int && data.episodeNumber >= 0 && data.episodeNumber <= 100000 &&
+             data.episodeTitle is string && data.episodeTitle.size() <= 300 &&
+             data.positionMs is int && data.positionMs >= 0 && data.positionMs <= 86400000 &&
+             data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 86400000 &&
+             data.positionMs <= data.durationMs + 60000 &&
+             data.updatedAtMs is int && data.updatedAtMs >= 0;
+    }
+
+    function isValidEpisodeProgress(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.episodeId is string && data.episodeId.size() >= 1 && data.episodeId.size() <= 350 &&
+             data.animeId is string && data.animeId.size() >= 1 && data.animeId.size() <= 300 &&
+             data.positionMs is int && data.positionMs >= 0 && data.positionMs <= 86400000 &&
+             data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 86400000 &&
+             data.positionMs <= data.durationMs + 60000 &&
+             data.updatedAtMs is int && data.updatedAtMs >= 0;
+    }
+
+    function isValidNobarRoom(data) {
+      return data.roomCode is string && data.roomCode.size() >= 4 && data.roomCode.size() <= 16 && data.roomCode.matches('^[A-Z0-9]+$') &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 80 &&
+             (!('subtitle' in data) || data.subtitle == null || (data.subtitle is string && data.subtitle.size() <= 140)) &&
+             isValidId(data.hostUid) &&
+             data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 60 &&
+             isValidOptionalPhotoUrl(data, 'hostPhotoUrl') &&
+             (!('coHostUid' in data) || data.coHostUid == null || isValidId(data.coHostUid)) &&
+             (!('coHostName' in data) || data.coHostName == null || (data.coHostName is string && data.coHostName.size() <= 60)) &&
+             data.animeId is string && data.animeId.size() >= 1 && data.animeId.size() <= 300 &&
+             data.animeTitle is string && data.animeTitle.size() >= 1 && data.animeTitle.size() <= 300 &&
+             isValidOptionalUrl(data, 'posterUrl') &&
+             (!('posterResName' in data) || data.posterResName == null || (data.posterResName is string && data.posterResName.size() <= 150)) &&
+             (!('sourceSlug' in data) || data.sourceSlug == null || (data.sourceSlug is string && data.sourceSlug.size() <= 40)) &&
+             data.episodeId is string && data.episodeId.size() >= 1 && data.episodeId.size() <= 350 &&
+             data.episodeNumber is int && data.episodeNumber >= 0 && data.episodeNumber <= 100000 &&
+             (!('episodeTitle' in data) || data.episodeTitle == null || (data.episodeTitle is string && data.episodeTitle.size() <= 200)) &&
+             (!('quality' in data) || data.quality == null || (data.quality is string && data.quality.size() <= 20)) &&
+             data.privacy in ['PUBLIC', 'PRIVATE'] &&
+             data.status in ['LIVE', 'ENDED'] &&
+             data.locked is bool &&
+             data.maxParticipants is int && data.maxParticipants >= 2 && data.maxParticipants <= 20 &&
+             data.participantCount is int && data.participantCount >= 0 && data.participantCount <= data.maxParticipants &&
+             (!('participantUids' in data) || (data.participantUids is list && data.participantUids.size() <= data.maxParticipants)) &&
+             (!('invitedUids' in data) || (data.invitedUids is list && data.invitedUids.size() <= 50)) &&
+             data.playbackPositionMs is int && data.playbackPositionMs >= 0 && data.playbackPositionMs <= 86400000 &&
+             data.playing is bool;
+    }
+
+    function isValidNobarRoomUpdateFields(data, maxP) {
+      return data.title is string && data.title.size() >= 1 && data.title.size() <= 80 &&
+             (!('subtitle' in data) || data.subtitle == null || (data.subtitle is string && data.subtitle.size() <= 140)) &&
+             (!('coHostUid' in data) || data.coHostUid == null || isValidId(data.coHostUid)) &&
+             (!('coHostName' in data) || data.coHostName == null || (data.coHostName is string && data.coHostName.size() <= 60)) &&
+             data.episodeId is string && data.episodeId.size() >= 1 && data.episodeId.size() <= 350 &&
+             data.episodeNumber is int && data.episodeNumber >= 0 && data.episodeNumber <= 100000 &&
+             (!('episodeTitle' in data) || data.episodeTitle == null || (data.episodeTitle is string && data.episodeTitle.size() <= 200)) &&
+             (!('quality' in data) || data.quality == null || (data.quality is string && data.quality.size() <= 20)) &&
+             data.privacy in ['PUBLIC', 'PRIVATE'] &&
+             data.status in ['LIVE', 'ENDED'] &&
+             data.locked is bool &&
+             data.participantCount is int && data.participantCount >= 0 && data.participantCount <= maxP &&
+             (!('participantUids' in data) || (data.participantUids is list && data.participantUids.size() <= maxP)) &&
+             (!('invitedUids' in data) || (data.invitedUids is list && data.invitedUids.size() <= 50)) &&
+             data.playbackPositionMs is int && data.playbackPositionMs >= 0 && data.playbackPositionMs <= 86400000 &&
+             data.playing is bool;
+    }
+
+    function isValidNobarInviteAppend(newInvites, oldInvites) {
+      return newInvites is list &&
+             oldInvites is list &&
+             newInvites.hasAll(oldInvites) &&
+             newInvites.size() <= oldInvites.size() + 1;
+    }
+
+    function isValidNobarSelfMembershipChange(roomId, newData, oldData, newUids, oldUids, uid) {
+      return newUids is list &&
+             oldUids is list &&
+             (
+               (
+                 !(uid in oldUids) &&
+                 oldData.locked == false &&
+                 (uid in newUids) &&
+                 newUids.hasAll(oldUids) &&
+                 newUids.size() == oldUids.size() + 1 &&
+                 newData.participantCount == oldData.participantCount + 1 &&
+                 newData.participantCount <= oldData.maxParticipants &&
+                 existsAfter(/databases/$(database)/documents/nobar_rooms/$(roomId)/participants/$(uid))
+               ) || (
+                 (uid in oldUids) &&
+                 !(uid in newUids) &&
+                 oldUids.hasAll(newUids) &&
+                 newUids.size() == oldUids.size() - 1 &&
+                 newData.participantCount == (oldData.participantCount > 0 ? oldData.participantCount - 1 : 0)
+               )
+             );
+    }
+
+    function canUpdateNobarRoomByRole(roomId, newData, oldData, changed, uid) {
+      return (
+        uid == oldData.hostUid &&
+        changed.hasOnly([
+          'title', 'subtitle', 'coHostUid', 'coHostName',
+          'episodeId', 'episodeNumber', 'episodeTitle',
+          'quality', 'privacy', 'status', 'locked',
+          'participantCount', 'participantUids', 'invitedUids',
+          'playbackPositionMs', 'playing', 'updatedAt'
+        ])
+      ) || (
+        oldData.status == 'LIVE' &&
+        oldData.get('coHostUid', '') == uid &&
+        uid != '' &&
+        changed.hasOnly([
+          'episodeId', 'episodeNumber', 'episodeTitle',
+          'quality', 'locked', 'playbackPositionMs', 'playing', 'updatedAt'
+        ])
+      ) || (
+        oldData.status == 'LIVE' &&
+        uid in oldData.get('participantUids', []) &&
+        changed.hasOnly(['invitedUids', 'updatedAt']) &&
+        isValidNobarInviteAppend(newData.get('invitedUids', []), oldData.get('invitedUids', []))
+      ) || (
+        oldData.status == 'LIVE' &&
+        newData.status == 'LIVE' &&
+        changed.hasOnly(['participantCount', 'participantUids', 'updatedAt']) &&
+        isValidNobarSelfMembershipChange(
+          roomId,
+          newData,
+          oldData,
+          newData.get('participantUids', []),
+          oldData.get('participantUids', []),
+          uid
+        )
+      );
+    }
+
+    function isValidNobarParticipantCreate(afterRoom, newData, participantUid, uid) {
+      return afterRoom.status == 'LIVE' &&
+             (afterRoom.hostUid == uid || afterRoom.locked == false) &&
+             (uid in afterRoom.get('participantUids', [afterRoom.hostUid])) &&
+             newData.keys().hasAll(['userId', 'displayName', 'role', 'muted', 'joinedAtMs', 'updatedAt']) &&
+             newData.keys().hasOnly(['userId', 'displayName', 'photoUrl', 'role', 'muted', 'joinedAtMs', 'updatedAt']) &&
+             newData.userId == participantUid &&
+             newData.displayName is string && newData.displayName.size() >= 1 && newData.displayName.size() <= 60 &&
+             isValidOptionalPhotoUrl(newData, 'photoUrl') &&
+             newData.role in ['HOST', 'CO_HOST', 'MEMBER'] &&
+             (newData.role != 'HOST' || afterRoom.hostUid == uid) &&
+             (newData.role != 'CO_HOST' || afterRoom.get('coHostUid', '') == uid) &&
+             newData.muted is bool &&
+             newData.joinedAtMs is int && newData.joinedAtMs >= 0 &&
+             newData.updatedAt is timestamp && newData.updatedAt <= request.time;
+    }
+
+    function canReadNobarRoomData(roomData, uid) {
+      return roomData.privacy == 'PUBLIC' ||
+             roomData.hostUid == uid ||
+             roomData.get('coHostUid', '') == uid ||
+             (uid in roomData.get('participantUids', [])) ||
+             (uid in roomData.get('invitedUids', []));
+    }
+
+    // Account registration & approval records (Spark Plan — no Cloud Functions needed)
+    match /account_requests/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll(['userId', 'username', 'usernameLower', 'status', 'canLogin', 'role', 'blocked', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly([
+                         'userId',
+                         'username',
+                         'usernameLower',
+                         'email',
+                         'contactEmail',
+                         'contactEmailLower',
+                         'status',
+                         'canLogin',
+                         'role',
+                         'blocked',
+                         'blockReason',
+                         'rejectionReason',
+                         'reviewedBy',
+                         'createdAt',
+                         'updatedAt'
+                       ]) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().username is string &&
+                       incoming().username.size() >= 3 &&
+                       incoming().username.size() <= 24 &&
+                       incoming().username.matches('^[a-zA-Z0-9_]+$') &&
+                       incoming().usernameLower is string &&
+                       incoming().usernameLower == incoming().username.lower() &&
+                       (!('email' in incoming()) || incoming().email == null || (incoming().email is string && incoming().email.size() <= 160)) &&
+                       (!('contactEmail' in incoming()) || incoming().contactEmail == null || (incoming().contactEmail is string && incoming().contactEmail.size() <= 160)) &&
+                       (!('contactEmailLower' in incoming()) || incoming().contactEmailLower == null || (incoming().contactEmailLower is string && incoming().contactEmailLower.size() <= 160)) &&
+                       incoming().status == 'PENDING' &&
+                       incoming().canLogin == false &&
+                       incoming().role == 'user' &&
+                       incoming().blocked == false &&
+                       incoming().get('blockReason', null) == null &&
+                       incoming().get('rejectionReason', null) == null &&
+                       incoming().get('reviewedBy', null) == null &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+
+      allow update: if isAdmin() &&
+                       isValidId(userId) &&
+                       request.auth.uid != userId &&
+                       (!('userId' in existing()) || existing().userId == null || incoming().userId == existing().userId) &&
+                       (!('username' in existing()) || existing().username == null || incoming().username == existing().username) &&
+                       (!('usernameLower' in existing()) || existing().usernameLower == null || incoming().usernameLower == existing().usernameLower) &&
+                       (incoming().get('role', 'user') in ['user', null]) &&
+                       (existing().get('role', 'user') in ['user', null]) &&
+                       (!('createdAt' in existing()) || existing().createdAt == null || incoming().createdAt == existing().createdAt) &&
+                       incoming().status in ['PENDING', 'APPROVED', 'REJECTED', 'BLOCKED'] &&
+                       (!('canLogin' in incoming()) || incoming().canLogin == null || incoming().canLogin is bool) &&
+                       (!('blocked' in incoming()) || incoming().blocked == null || incoming().blocked is bool) &&
+                       (!('blockReason' in incoming()) || incoming().blockReason == null || (incoming().blockReason is string && incoming().blockReason.size() <= 300)) &&
+                       (!('rejectionReason' in incoming()) || incoming().rejectionReason == null || (incoming().rejectionReason is string && incoming().rejectionReason.size() <= 300)) &&
+                       (!('adminNote' in incoming()) || incoming().adminNote == null || (incoming().adminNote is string && incoming().adminNote.size() <= 300)) &&
+                       (!('reviewedBy' in incoming()) || incoming().reviewedBy == null || (incoming().reviewedBy is string && incoming().reviewedBy.size() <= 160)) &&
+                       (!('reviewedByEmail' in incoming()) || incoming().reviewedByEmail == null || (incoming().reviewedByEmail is string && incoming().reviewedByEmail.size() <= 160)) &&
+                       (!('approvedBy' in incoming()) || incoming().approvedBy == null || (incoming().approvedBy is string && incoming().approvedBy.size() <= 160)) &&
+                       (!('rejectedBy' in incoming()) || incoming().rejectedBy == null || (incoming().rejectedBy is string && incoming().rejectedBy.size() <= 160)) &&
+                       (!('blockedBy' in incoming()) || incoming().blockedBy == null || (incoming().blockedBy is string && incoming().blockedBy.size() <= 160)) &&
+                       (!('unblockedBy' in incoming()) || incoming().unblockedBy == null || (incoming().unblockedBy is string && incoming().unblockedBy.size() <= 160)) &&
+                       (!('reviewedAt' in incoming()) || incoming().reviewedAt == null || incoming().reviewedAt is timestamp) &&
+                       (!('approvedAt' in incoming()) || incoming().approvedAt == null || incoming().approvedAt is timestamp) &&
+                       (!('rejectedAt' in incoming()) || incoming().rejectedAt == null || incoming().rejectedAt is timestamp) &&
+                       (!('blockedAt' in incoming()) || incoming().blockedAt == null || incoming().blockedAt is timestamp) &&
+                       (!('unblockedAt' in incoming()) || incoming().unblockedAt == null || incoming().unblockedAt is timestamp) &&
+                       (!('updatedAt' in incoming()) || incoming().updatedAt is timestamp) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'userId',
+                         'username',
+                         'usernameLower',
+                         'status',
+                         'canLogin',
+                         'role',
+                         'blocked',
+                         'blockReason',
+                         'blockedBy',
+                         'blockedAt',
+                         'unblockedBy',
+                         'unblockedAt',
+                         'rejectionReason',
+                         'adminNote',
+                         'reviewedBy',
+                         'reviewedByEmail',
+                         'reviewedAt',
+                         'approvedBy',
+                         'approvedAt',
+                         'rejectedBy',
+                         'rejectedAt',
+                         'updatedAt'
+                       ]);
+
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // Username uniqueness index (no public enumeration; owner can verify own doc, admin can manage/verify)
+    match /username_index/{usernameLower} {
+      allow get: if isAdmin() ||
+                    (isSignedIn() && resource != null && resource.data.userId == request.auth.uid);
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+                       isValidId(usernameLower) &&
+                       usernameLower.size() >= 3 &&
+                       usernameLower.size() <= 24 &&
+                       usernameLower.matches('^[a-z0-9_]+$') &&
+                       incoming().keys().hasAll(['userId', 'usernameLower', 'createdAt']) &&
+                       incoming().keys().hasOnly(['userId', 'username', 'usernameLower', 'createdAt']) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().usernameLower == usernameLower &&
+                       (!('username' in incoming()) || (incoming().username is string && incoming().username.lower() == usernameLower)) &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time;
+
+      allow update: if (
+                         isAdmin() &&
+                         isValidId(usernameLower) &&
+                         usernameLower.size() >= 3 &&
+                         usernameLower.size() <= 24 &&
+                         usernameLower.matches('^[a-z0-9_]+$') &&
+                         incoming().keys().hasAll(['userId', 'usernameLower', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'username', 'usernameLower', 'createdAt', 'updatedAt']) &&
+                         isValidId(incoming().userId) &&
+                         incoming().usernameLower == usernameLower &&
+                         (!('username' in incoming()) || (incoming().username is string && incoming().username.lower() == usernameLower)) &&
+                         incoming().createdAt is timestamp
+                       ) || (
+                         isSignedIn() &&
+                         isValidId(usernameLower) &&
+                         usernameLower.size() >= 3 &&
+                         usernameLower.size() <= 24 &&
+                         usernameLower.matches('^[a-z0-9_]+$') &&
+                         incoming().keys().hasAll(['userId', 'usernameLower', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'username', 'usernameLower', 'createdAt']) &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().usernameLower == usernameLower &&
+                         (!('username' in incoming()) || (incoming().username is string && incoming().username.lower() == usernameLower)) &&
+                         incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                         (
+                           !('userId' in existing()) ||
+                           existing().userId == null ||
+                           existing().userId == '' ||
+                           existing().userId == request.auth.uid ||
+                           (
+                             exists(/databases/$(database)/documents/account_requests/$(existing().userId)) &&
+                             get(/databases/$(database)/documents/account_requests/$(existing().userId)).data.get('status', 'PENDING') == 'REJECTED' &&
+                             (get(/databases/$(database)/documents/account_requests/$(existing().userId)).data.get('blocked', false) in [false, null]) &&
+                             (
+                               !exists(/databases/$(database)/documents/users/$(existing().userId)) ||
+                               (
+                                 (get(/databases/$(database)/documents/users/$(existing().userId)).data.get('blocked', false) in [false, null]) &&
+                                 !(get(/databases/$(database)/documents/users/$(existing().userId)).data.get('status', 'PENDING') in ['APPROVED', 'BLOCKED']) &&
+                                 (get(/databases/$(database)/documents/users/$(existing().userId)).data.get('canLogin', false) in [false, null])
+                               )
+                             )
+                           ) ||
+                           (
+                             !exists(/databases/$(database)/documents/account_requests/$(existing().userId)) &&
+                             (
+                               !exists(/databases/$(database)/documents/users/$(existing().userId)) ||
+                               (
+                                 get(/databases/$(database)/documents/users/$(existing().userId)).data.get('status', '') == 'REJECTED' &&
+                                 (get(/databases/$(database)/documents/users/$(existing().userId)).data.get('blocked', false) in [false, null]) &&
+                                 (get(/databases/$(database)/documents/users/$(existing().userId)).data.get('canLogin', false) in [false, null])
+                               )
+                             )
+                           )
+                         )
+                       );
+
+      allow delete: if isAdmin() || (isSignedIn() && (!('userId' in existing()) || existing().userId == request.auth.uid));
+    }
+
+    // Password reset requests submitted by users and reviewed/tracked by Admins in Verifier
+    match /password_reset_requests/{requestId} {
+      allow get, list: if isAdmin();
+
+      allow create: if isValidId(requestId) &&
+                       incoming().keys().hasAll(['username', 'usernameLower', 'status', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['username', 'usernameLower', 'contactEmail', 'note', 'status', 'createdAt', 'updatedAt']) &&
+                       incoming().username is string &&
+                       incoming().username.size() >= 3 &&
+                       incoming().username.size() <= 24 &&
+                       incoming().username.matches('^[a-zA-Z0-9_]+$') &&
+                       incoming().usernameLower is string &&
+                       incoming().usernameLower == incoming().username.lower() &&
+                       (!('contactEmail' in incoming()) || incoming().contactEmail == null || (incoming().contactEmail is string && incoming().contactEmail.size() <= 160)) &&
+                       (!('note' in incoming()) || incoming().note == null || (incoming().note is string && incoming().note.size() <= 300)) &&
+                       incoming().status == 'OPEN' &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+
+      allow update: if isAdmin() &&
+                       isValidId(requestId) &&
+                       incoming().username == existing().username &&
+                       incoming().usernameLower == existing().usernameLower &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().status in ['OPEN', 'IN_PROGRESS', 'RESOLVED', 'REJECTED'] &&
+                       (!('adminNote' in incoming()) || incoming().adminNote == null || (incoming().adminNote is string && incoming().adminNote.size() <= 300)) &&
+                       (!('reviewedBy' in incoming()) || incoming().reviewedBy == null || (incoming().reviewedBy is string && incoming().reviewedBy.size() <= 128)) &&
+                       (!('reviewedAt' in incoming()) || incoming().reviewedAt == null || (incoming().reviewedAt is timestamp && incoming().reviewedAt <= request.time)) &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'status',
+                         'adminNote',
+                         'reviewedBy',
+                         'reviewedAt',
+                         'updatedAt'
+                       ]);
+
+      allow delete: if isAdmin();
+    }
+
+    // Admin membership records read by Animeindo Verifier & security rules; managed outside Animeindo V4
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    // Append-only audit logs readable only by verified active admins
+    match /audit_logs/{logId} {
+      allow get, list: if isAdmin();
+
+      allow create: if (
+                         isAdmin() &&
+                         incoming().keys().hasAll(['action', 'actorUid', 'createdAt']) &&
+                         incoming().actorUid == request.auth.uid &&
+                         (!('actorType' in incoming()) || incoming().actorType in ['ADMIN', 'SUPER_ADMIN', 'admin', 'super_admin']) &&
+                         incoming().action is string && incoming().action.size() >= 1 && incoming().action.size() <= 80 &&
+                         incoming().createdAt is timestamp
+                       ) || (
+                         isSignedIn() &&
+                         incoming().keys().hasAll(['action', 'actorUid', 'actorType', 'targetUserId', 'createdAt']) &&
+                         incoming().keys().hasOnly(['action', 'actorUid', 'actorEmail', 'actorType', 'targetUserId', 'targetUsername', 'details', 'createdAt']) &&
+                         incoming().actorUid == request.auth.uid &&
+                         incoming().targetUserId == request.auth.uid &&
+                         incoming().actorType == 'USER' &&
+                         incoming().action in ['REGISTER_ACCOUNT', 'CHANGE_OWN_PASSWORD', 'DELETE_OWN_ACCOUNT'] &&
+                         incoming().createdAt is timestamp && incoming().createdAt <= request.time
+                       );
+
+      allow update, delete: if false;
+    }
+
+    // Private PII-containing user profile documents (Owner & Admins only)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if (
+                         isOwner(userId) &&
+                         isValidId(userId) &&
+                         incoming().keys().hasAll(['userId', 'displayName', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly([
+                           'userId',
+                           'username',
+                           'usernameLower',
+                           'displayName',
+                           'email',
+                           'contactEmail',
+                           'photoUrl',
+                           'preferredAccent',
+                           'status',
+                           'canLogin',
+                           'role',
+                           'blocked',
+                           'createdAt',
+                           'updatedAt'
+                         ]) &&
+                         incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         isValidUserProfile(incoming(), userId) &&
+                         (!('username' in incoming()) || (incoming().username is string && incoming().username.size() >= 3 && incoming().username.size() <= 24 && incoming().username.matches('^[a-zA-Z0-9_]+$'))) &&
+                         (!('usernameLower' in incoming()) || (('username' in incoming()) && incoming().usernameLower is string && incoming().usernameLower.size() >= 3 && incoming().usernameLower.size() <= 24 && incoming().usernameLower.matches('^[a-z0-9_]+$') && incoming().usernameLower == incoming().username.lower())) &&
+                         (!('email' in incoming()) || incoming().email == null || (incoming().email is string && incoming().email.size() <= 160)) &&
+                         (!('contactEmail' in incoming()) || incoming().contactEmail == null || (incoming().contactEmail is string && incoming().contactEmail.size() <= 160)) &&
+                         incoming().get('role', 'user') == 'user' &&
+                         incoming().get('blocked', false) == false &&
+                         (
+                           (
+                             incoming().keys().hasAll(['userId', 'username', 'usernameLower', 'displayName', 'status', 'canLogin', 'role', 'blocked', 'createdAt', 'updatedAt']) &&
+                             incoming().status == 'PENDING' &&
+                             incoming().canLogin == false &&
+                             incoming().role == 'user' &&
+                             incoming().blocked == false
+                           ) || (
+                             isApprovedAccount(userId) &&
+                             incoming().get('status', 'APPROVED') == 'APPROVED' &&
+                             incoming().get('canLogin', true) == true
+                           )
+                         )
+                       ) || (
+                         isAdmin() &&
+                         isValidId(userId) &&
+                         request.auth.uid != userId &&
+                         (!('userId' in incoming()) || incoming().userId == userId) &&
+                         (!('displayName' in incoming()) || incoming().displayName == null || (incoming().displayName is string && incoming().displayName.size() >= 1 && incoming().displayName.size() <= 100)) &&
+                         (incoming().get('role', 'user') in ['user', null]) &&
+                         incoming().get('status', 'APPROVED') in ['PENDING', 'APPROVED', 'REJECTED', 'BLOCKED'] &&
+                         (!('canLogin' in incoming()) || incoming().canLogin == null || incoming().canLogin is bool) &&
+                         (!('blocked' in incoming()) || incoming().blocked == null || incoming().blocked is bool) &&
+                         (!('createdAt' in incoming()) || incoming().createdAt is timestamp) &&
+                         (!('updatedAt' in incoming()) || incoming().updatedAt is timestamp)
+                       );
+
+      allow update: if (
+                         isOwner(userId) &&
+                         isValidId(userId) &&
+                         isApprovedAccount(userId) &&
+                         resource != null &&
+                         isValidUserProfileUpdate(incoming(), existing(), userId) &&
+                         (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'accountId',
+                           'displayName',
+                           'displayNameLower',
+                           'photoUrl',
+                           'preferredAccent',
+                           'bio',
+                           'location',
+                           'socialLink',
+                           'onlineStatus',
+                           'lastSeenAt',
+                           'level',
+                           'xp',
+                           'dailyXpDate',
+                           'dailyXpEarned',
+                           'lastXpAwardAt',
+                           'nobarCount',
+                           'friendCount',
+                           'bookmarkCount',
+                           'historyCount',
+                           'updatedAt'
+                         ])
+                       ) || (
+                         isAdmin() &&
+                         isValidId(userId) &&
+                         request.auth.uid != userId &&
+                         (!('userId' in existing()) || existing().userId == null || incoming().userId == existing().userId) &&
+                         (!('createdAt' in existing()) || existing().createdAt == null || incoming().createdAt == existing().createdAt) &&
+                         (!('username' in existing()) || existing().username == null || !('username' in incoming()) || incoming().username == existing().username) &&
+                         (!('usernameLower' in existing()) || existing().usernameLower == null || !('usernameLower' in incoming()) || incoming().usernameLower == existing().usernameLower) &&
+                         (incoming().get('role', 'user') in ['user', null]) &&
+                         (existing().get('role', 'user') in ['user', null]) &&
+                         (!('status' in incoming()) || incoming().status in ['PENDING', 'APPROVED', 'REJECTED', 'BLOCKED']) &&
+                         (!('canLogin' in incoming()) || incoming().canLogin == null || incoming().canLogin is bool) &&
+                         (!('blocked' in incoming()) || incoming().blocked == null || incoming().blocked is bool) &&
+                         (!('updatedAt' in incoming()) || incoming().updatedAt is timestamp) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'userId',
+                           'username',
+                           'usernameLower',
+                           'displayName',
+                           'email',
+                           'contactEmail',
+                           'status',
+                           'canLogin',
+                           'role',
+                           'blocked',
+                           'blockReason',
+                           'blockedBy',
+                           'blockedAt',
+                           'unblockedBy',
+                           'unblockedAt',
+                           'rejectionReason',
+                           'adminNote',
+                           'reviewedBy',
+                           'reviewedByEmail',
+                           'reviewedAt',
+                           'approvedBy',
+                           'approvedAt',
+                           'rejectedBy',
+                           'rejectedAt',
+                           'createdAt',
+                           'updatedAt'
+                         ])
+                       );
+
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+
+      match /bookmarks/{bookmarkDocId} {
+        allow get: if isOwner(userId) && isApprovedAccount(userId) && isValidId(bookmarkDocId);
+        allow list: if isOwner(userId) && isApprovedAccount(userId);
+
+        allow create: if isOwner(userId) &&
+                         isApprovedAccount(userId) &&
+                         isValidId(bookmarkDocId) &&
+                         incoming().keys().hasAll(['userId', 'animeId', 'title', 'posterResName', 'sourceSlug', 'rating', 'totalEpisodes', 'addedAtMs', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'animeId', 'title', 'posterResName', 'posterUrl', 'sourceSlug', 'rating', 'totalEpisodes', 'addedAtMs', 'createdAt', 'updatedAt']) &&
+                         incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         isValidAnimeSaveRecord(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isApprovedAccount(userId) &&
+                         isValidId(bookmarkDocId) &&
+                         resource != null &&
+                         isValidAnimeSaveRecord(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().animeId == existing().animeId &&
+                         (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'posterResName', 'posterUrl', 'sourceSlug', 'rating', 'totalEpisodes', 'addedAtMs', 'updatedAt']);
+
+        allow delete: if isValidId(bookmarkDocId) && (isOwner(userId) || isAdmin());
+      }
+
+      match /favorites/{favoriteDocId} {
+        allow get: if isOwner(userId) && isApprovedAccount(userId) && isValidId(favoriteDocId);
+        allow list: if isOwner(userId) && isApprovedAccount(userId);
+
+        allow create: if isOwner(userId) &&
+                         isApprovedAccount(userId) &&
+                         isValidId(favoriteDocId) &&
+                         incoming().keys().hasAll(['userId', 'animeId', 'title', 'posterResName', 'sourceSlug', 'rating', 'totalEpisodes', 'addedAtMs', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'animeId', 'title', 'posterResName', 'posterUrl', 'sourceSlug', 'rating', 'totalEpisodes', 'addedAtMs', 'createdAt', 'updatedAt']) &&
+                         incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         isValidAnimeSaveRecord(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isApprovedAccount(userId) &&
+                         isValidId(favoriteDocId) &&
+                         resource != null &&
+                         isValidAnimeSaveRecord(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().animeId == existing().animeId &&
+                         (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'posterResName', 'posterUrl', 'sourceSlug', 'rating', 'totalEpisodes', 'addedAtMs', 'updatedAt']);
+
+        allow delete: if isValidId(favoriteDocId) && (isOwner(userId) || isAdmin());
+      }
+
+      match /watch_history/{historyDocId} {
+        allow get: if isOwner(userId) && isApprovedAccount(userId) && isValidId(historyDocId);
+        allow list: if isOwner(userId) && isApprovedAccount(userId);
+
+        allow create: if isOwner(userId) &&
+                         isApprovedAccount(userId) &&
+                         isValidId(historyDocId) &&
+                         incoming().keys().hasAll(['userId', 'animeId', 'animeTitle', 'posterResName', 'sourceSlug', 'episodeId', 'episodeNumber', 'episodeTitle', 'positionMs', 'durationMs', 'updatedAtMs', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'animeId', 'animeTitle', 'posterResName', 'posterUrl', 'sourceSlug', 'episodeId', 'episodeNumber', 'episodeTitle', 'positionMs', 'durationMs', 'updatedAtMs', 'createdAt', 'updatedAt']) &&
+                         incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         isValidWatchHistory(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isApprovedAccount(userId) &&
+                         isValidId(historyDocId) &&
+                         resource != null &&
+                         isValidWatchHistory(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().animeId == existing().animeId &&
+                         (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['animeTitle', 'posterResName', 'posterUrl', 'sourceSlug', 'episodeId', 'episodeNumber', 'episodeTitle', 'positionMs', 'durationMs', 'updatedAtMs', 'updatedAt']);
+
+        allow delete: if isValidId(historyDocId) && (isOwner(userId) || isAdmin());
+      }
+
+      match /episode_progress/{progressDocId} {
+        allow get: if isOwner(userId) && isApprovedAccount(userId) && isValidId(progressDocId);
+        allow list: if isOwner(userId) && isApprovedAccount(userId);
+
+        allow create: if isOwner(userId) &&
+                         isApprovedAccount(userId) &&
+                         isValidId(progressDocId) &&
+                         incoming().keys().hasAll(['userId', 'episodeId', 'animeId', 'positionMs', 'durationMs', 'updatedAtMs', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'episodeId', 'animeId', 'positionMs', 'durationMs', 'updatedAtMs', 'createdAt', 'updatedAt']) &&
+                         incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         isValidEpisodeProgress(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isApprovedAccount(userId) &&
+                         isValidId(progressDocId) &&
+                         resource != null &&
+                         isValidEpisodeProgress(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().episodeId == existing().episodeId &&
+                         incoming().animeId == existing().animeId &&
+                         (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['positionMs', 'durationMs', 'updatedAtMs', 'updatedAt']);
+
+        allow delete: if isValidId(progressDocId) && (isOwner(userId) || isAdmin());
+      }
+
+      // Idempotent XP claim records (prevents duplicate episode/activity XP farming)
+      match /xp_claims/{claimId} {
+        allow get: if isOwner(userId) && isApprovedAccount(userId) && isValidId(claimId);
+        allow list: if isOwner(userId) && isApprovedAccount(userId);
+
+        allow create: if isOwner(userId) &&
+                         isApprovedAccount(userId) &&
+                         isValidId(claimId) &&
+                         incoming().keys().hasAll(['userId', 'claimKey', 'sourceType', 'amount', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'claimKey', 'sourceType', 'amount', 'createdAt']) &&
+                         incoming().userId == userId &&
+                         incoming().claimKey == claimId &&
+                         incoming().sourceType in ['WATCH_EPISODE', 'NOBAR_SESSION', 'FRIEND_MILESTONE'] &&
+                         incoming().amount is int && incoming().amount >= 1 && incoming().amount <= 50 &&
+                         incoming().createdAt is timestamp && incoming().createdAt <= request.time;
+
+        allow update: if false;
+        allow delete: if isValidId(claimId) && (isOwner(userId) || isAdmin());
+      }
+    }
+
+    // PII-free public profile summary for approved user lookup, friends, and Nobar
+    match /public_profiles/{userId} {
+      allow get: if isValidId(userId) && isSignedIn() && isApprovedAccount(request.auth.uid);
+      allow list: if isSignedIn() && isApprovedAccount(request.auth.uid);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isApprovedAccount(userId) &&
+                       incoming().keys().hasAll(['userId', 'accountId', 'username', 'usernameLower', 'displayName', 'displayNameLower', 'level', 'xp', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly([
+                         'userId',
+                         'accountId',
+                         'username',
+                         'usernameLower',
+                         'displayName',
+                         'displayNameLower',
+                         'photoUrl',
+                         'bio',
+                         'location',
+                         'socialLink',
+                         'level',
+                         'xp',
+                         'dailyXpDate',
+                         'dailyXpEarned',
+                         'lastXpAwardAt',
+                         'nobarCount',
+                         'friendCount',
+                         'bookmarkCount',
+                         'historyCount',
+                         'premiumLabel',
+                         'onlineStatus',
+                         'lastSeenAt',
+                         'joinedAtMs',
+                         'createdAt',
+                         'updatedAt'
+                       ]) &&
+                       (
+                         incoming().xp == 0 ||
+                         (
+                           exists(/databases/$(database)/documents/users/$(userId)) &&
+                           incoming().xp == get(/databases/$(database)/documents/users/$(userId)).data.get('xp', 0)
+                         )
+                       ) &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       isValidPublicProfileCommon(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isApprovedAccount(userId) &&
+                       resource != null &&
+                       incoming().userId == existing().userId &&
+                       incoming().accountId == existing().accountId &&
+                       incoming().username == existing().username &&
+                       incoming().usernameLower == existing().usernameLower &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       incoming().displayName is string && incoming().displayName.size() >= 1 && incoming().displayName.size() <= 60 &&
+                       incoming().displayNameLower is string && incoming().displayNameLower == incoming().displayName.lower() &&
+                       isValidAvatarPhotoUrl(incoming()) &&
+                       (!('bio' in incoming()) || incoming().bio == null || (incoming().bio is string && incoming().bio.size() <= 220)) &&
+                       (!('location' in incoming()) || incoming().location == null || (incoming().location is string && incoming().location.size() <= 80)) &&
+                       (!('socialLink' in incoming()) || incoming().socialLink == null || (incoming().socialLink is string && incoming().socialLink.size() <= 200)) &&
+                       (!('onlineStatus' in incoming()) || incoming().onlineStatus in ['ONLINE', 'OFFLINE']) &&
+                       isValidXpProgressUpdate(incoming(), existing()) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'displayName',
+                         'displayNameLower',
+                         'photoUrl',
+                         'bio',
+                         'location',
+                         'socialLink',
+                         'level',
+                         'xp',
+                         'dailyXpDate',
+                         'dailyXpEarned',
+                         'lastXpAwardAt',
+                         'nobarCount',
+                         'friendCount',
+                         'bookmarkCount',
+                         'historyCount',
+                         'premiumLabel',
+                         'onlineStatus',
+                         'lastSeenAt',
+                         'joinedAtMs',
+                         'updatedAt'
+                       ]);
+
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // Friend requests keyed deterministically as {fromUid}__{toUid}
+    match /friend_requests/{requestId} {
+      allow get: if isValidId(requestId) &&
+                    isSignedIn() &&
+                    isApprovedAccount(request.auth.uid) &&
+                    (
+                      (
+                        resource == null &&
+                        requestId.split('__').size() == 2 &&
+                        request.auth.uid in requestId.split('__')
+                      ) || (
+                        resource != null &&
+                        (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid)
+                      )
+                    );
+
+      allow list: if isSignedIn() &&
+                     isApprovedAccount(request.auth.uid) &&
+                     (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+
+      allow create: if isSignedIn() &&
+                       isValidId(requestId) &&
+                       isApprovedAccount(request.auth.uid) &&
+                       incoming().keys().hasAll(['fromUid', 'fromUsername', 'toUid', 'toUsername', 'status', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly([
+                         'fromUid',
+                         'fromUsername',
+                         'fromAccountId',
+                         'fromPhotoUrl',
+                         'fromLevel',
+                         'toUid',
+                         'toUsername',
+                         'toAccountId',
+                         'toPhotoUrl',
+                         'toLevel',
+                         'status',
+                         'createdAt',
+                         'updatedAt'
+                       ]) &&
+                       isValidId(incoming().fromUid) &&
+                       isValidId(incoming().toUid) &&
+                       incoming().fromUid == request.auth.uid &&
+                       incoming().toUid != request.auth.uid &&
+                       requestId == (incoming().fromUid + '__' + incoming().toUid) &&
+                       incoming().fromUsername is string && incoming().fromUsername.size() >= 1 && incoming().fromUsername.size() <= 60 &&
+                       incoming().toUsername is string && incoming().toUsername.size() >= 1 && incoming().toUsername.size() <= 60 &&
+                       (!('fromAccountId' in incoming()) || incoming().fromAccountId == null || (incoming().fromAccountId is string && incoming().fromAccountId.size() <= 40)) &&
+                       (!('toAccountId' in incoming()) || incoming().toAccountId == null || (incoming().toAccountId is string && incoming().toAccountId.size() <= 40)) &&
+                       isValidOptionalPhotoUrl(incoming(), 'fromPhotoUrl') &&
+                       isValidOptionalPhotoUrl(incoming(), 'toPhotoUrl') &&
+                       (!('fromLevel' in incoming()) || (incoming().fromLevel is int && incoming().fromLevel >= 1 && incoming().fromLevel <= 500)) &&
+                       (!('toLevel' in incoming()) || (incoming().toLevel is int && incoming().toLevel >= 1 && incoming().toLevel <= 500)) &&
+                       incoming().status == 'PENDING' &&
+                       exists(/databases/$(database)/documents/public_profiles/$(incoming().toUid)) &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+
+      allow update: if isSignedIn() &&
+                       isValidId(requestId) &&
+                       isApprovedAccount(request.auth.uid) &&
+                       resource != null &&
+                       incoming().fromUid == existing().fromUid &&
+                       incoming().toUid == existing().toUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+                       (
+                         (
+                           request.auth.uid == existing().toUid &&
+                           existing().status == 'PENDING' &&
+                           incoming().status in ['ACCEPTED', 'REJECTED']
+                         ) || (
+                           request.auth.uid == existing().fromUid &&
+                           (
+                             (existing().status == 'PENDING' && incoming().status == 'CANCELLED') ||
+                             (existing().status in ['REJECTED', 'CANCELLED'] && incoming().status == 'PENDING') ||
+                             (
+                               existing().status == 'ACCEPTED' &&
+                               incoming().status == 'PENDING' &&
+                               !exists(/databases/$(database)/documents/friendships/$(
+                                 existing().fromUid < existing().toUid
+                                   ? (existing().fromUid + '__' + existing().toUid)
+                                   : (existing().toUid + '__' + existing().fromUid)
+                               ))
+                             )
+                           )
+                         )
+                       );
+
+      allow delete: if isValidId(requestId) &&
+                       isSignedIn() &&
+                       isApprovedAccount(request.auth.uid) &&
+                       resource != null &&
+                       (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid || isAdmin());
+    }
+
+    // Mutual friendships keyed deterministically as {minUid}__{maxUid}
+    match /friendships/{friendshipId} {
+      allow get: if isValidId(friendshipId) &&
+                    isSignedIn() &&
+                    isApprovedAccount(request.auth.uid) &&
+                    (
+                      (
+                        resource == null &&
+                        friendshipId.split('__').size() == 2 &&
+                        request.auth.uid in friendshipId.split('__')
+                      ) || (
+                        resource != null &&
+                        request.auth.uid in existing().userIds
+                      )
+                    );
+
+      allow list: if isSignedIn() &&
+                     isApprovedAccount(request.auth.uid) &&
+                     request.auth.uid in resource.data.userIds;
+
+      allow create: if isSignedIn() &&
+                       isValidId(friendshipId) &&
+                       isApprovedAccount(request.auth.uid) &&
+                       incoming().keys().hasAll(['userIds', 'createdByUid', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userIds', 'createdByUid', 'createdAt', 'updatedAt']) &&
+                       incoming().userIds is list &&
+                       incoming().userIds.size() == 2 &&
+                       isValidId(incoming().userIds[0]) &&
+                       isValidId(incoming().userIds[1]) &&
+                       incoming().userIds[0] < incoming().userIds[1] &&
+                       friendshipId == (incoming().userIds[0] + '__' + incoming().userIds[1]) &&
+                       request.auth.uid in incoming().userIds &&
+                       incoming().createdByUid == request.auth.uid &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       (
+                         getAfter(/databases/$(database)/documents/friend_requests/$(
+                           (incoming().userIds[0] == request.auth.uid ? incoming().userIds[1] : incoming().userIds[0]) +
+                           '__' + request.auth.uid
+                         )).data.status == 'ACCEPTED'
+                       );
+
+      allow update: if false;
+
+      allow delete: if isValidId(friendshipId) &&
+                       isSignedIn() &&
+                       isApprovedAccount(request.auth.uid) &&
+                       resource != null &&
+                       (request.auth.uid in existing().userIds || isAdmin());
+    }
+
+    // User activity feed entries
+    match /user_activity/{activityId} {
+      allow get: if isValidId(activityId) && isSignedIn() && isApprovedAccount(request.auth.uid);
+      allow list: if isSignedIn() && isApprovedAccount(request.auth.uid);
+
+      allow create: if isSignedIn() &&
+                       isValidId(activityId) &&
+                       isApprovedAccount(request.auth.uid) &&
+                       incoming().keys().hasAll(['userId', 'type', 'title', 'timestampMs', 'createdAt']) &&
+                       incoming().keys().hasOnly(['userId', 'type', 'title', 'subtitle', 'animeId', 'xpEarned', 'timestampMs', 'createdAt']) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().type in ['WATCHED_EPISODE', 'LEVEL_UP', 'NOBAR_HOST', 'NOBAR_JOIN', 'FRIEND_ADDED', 'BOOKMARK_ADDED'] &&
+                       incoming().title is string && incoming().title.size() >= 1 && incoming().title.size() <= 140 &&
+                       (!('subtitle' in incoming()) || incoming().subtitle == null || (incoming().subtitle is string && incoming().subtitle.size() <= 200)) &&
+                       (!('animeId' in incoming()) || incoming().animeId == null || (incoming().animeId is string && incoming().animeId.size() <= 300)) &&
+                       (!('xpEarned' in incoming()) || (incoming().xpEarned is int && incoming().xpEarned >= 0 && incoming().xpEarned <= 50)) &&
+                       incoming().timestampMs is int && incoming().timestampMs >= 0 &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time;
+
+      allow update: if false;
+      allow delete: if isValidId(activityId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+    }
+
+    // Room code lookup index for joining PRIVATE or PUBLIC rooms by exact 6-char code (no listing)
+    match /nobar_room_codes/{roomCode} {
+      allow get: if isValidId(roomCode) &&
+                    roomCode.matches('^[A-Z0-9]{4,16}$') &&
+                    isSignedIn() &&
+                    isApprovedAccount(request.auth.uid);
+      allow list: if false;
+
+      allow create: if isValidId(roomCode) &&
+                       roomCode.matches('^[A-Z0-9]{4,16}$') &&
+                       isSignedIn() &&
+                       isApprovedAccount(request.auth.uid) &&
+                       incoming().keys().hasAll(['roomId', 'roomCode', 'hostUid', 'privacy', 'status', 'createdAt']) &&
+                       incoming().keys().hasOnly(['roomId', 'roomCode', 'hostUid', 'privacy', 'status', 'createdAt', 'updatedAt']) &&
+                       isValidId(incoming().roomId) &&
+                       incoming().roomCode == roomCode &&
+                       incoming().hostUid == request.auth.uid &&
+                       incoming().privacy in ['PUBLIC', 'PRIVATE'] &&
+                       incoming().status == 'LIVE' &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time;
+
+      allow update: if isValidId(roomCode) &&
+                       isSignedIn() &&
+                       isApprovedAccount(request.auth.uid) &&
+                       resource != null &&
+                       existing().hostUid == request.auth.uid &&
+                       incoming().hostUid == existing().hostUid &&
+                       incoming().roomId == existing().roomId &&
+                       incoming().roomCode == existing().roomCode &&
+                       incoming().privacy in ['PUBLIC', 'PRIVATE'] &&
+                       incoming().status in ['LIVE', 'ENDED'];
+
+      allow delete: if isValidId(roomCode) &&
+                       isSignedIn() &&
+                       isApprovedAccount(request.auth.uid) &&
+                       resource != null &&
+                       (existing().hostUid == request.auth.uid || isAdmin());
+    }
+
+    // Watch Party (Nobar) rooms
+    match /nobar_rooms/{roomId} {
+      allow get: if isValidId(roomId) &&
+                    isSignedIn() &&
+                    isApprovedAccount(request.auth.uid) &&
+                    (
+                      resource == null ||
+                      canReadNobarRoomData(existing(), request.auth.uid) ||
+                      exists(/databases/$(database)/documents/nobar_invitations/$(roomId + '__' + request.auth.uid)) ||
+                      exists(/databases/$(database)/documents/nobar_rooms/$(roomId)/participants/$(request.auth.uid))
+                    );
+
+      allow list: if isSignedIn() &&
+                     isApprovedAccount(request.auth.uid) &&
+                     canReadNobarRoomData(resource.data, request.auth.uid);
+
+      allow create: if isSignedIn() &&
+                       isValidId(roomId) &&
+                       isApprovedAccount(request.auth.uid) &&
+                       incoming().keys().hasAll([
+                         'roomCode', 'title', 'hostUid', 'hostName',
+                         'animeId', 'animeTitle', 'episodeId', 'episodeNumber',
+                         'privacy', 'status', 'locked', 'maxParticipants',
+                         'participantCount', 'playbackPositionMs', 'playing',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'roomCode', 'title', 'subtitle', 'hostUid', 'hostName', 'hostPhotoUrl',
+                         'coHostUid', 'coHostName', 'animeId', 'animeTitle', 'posterUrl',
+                         'posterResName', 'sourceSlug', 'episodeId', 'episodeNumber',
+                         'episodeTitle', 'quality', 'privacy', 'status', 'locked',
+                         'maxParticipants', 'participantCount', 'participantUids', 'invitedUids',
+                         'playbackPositionMs', 'playing', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().hostUid == request.auth.uid &&
+                       incoming().status == 'LIVE' &&
+                       incoming().get('coHostUid', null) == null &&
+                       incoming().get('participantUids', [request.auth.uid]) == [request.auth.uid] &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       isValidNobarRoom(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(roomId) &&
+                       isApprovedAccount(request.auth.uid) &&
+                       resource != null &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       isValidNobarRoomUpdateFields(incoming(), existing().maxParticipants) &&
+                       canUpdateNobarRoomByRole(
+                         roomId,
+                         incoming(),
+                         existing(),
+                         incoming().diff(existing()).affectedKeys(),
+                         request.auth.uid
+                       );
+
+      allow delete: if isValidId(roomId) &&
+                       isSignedIn() &&
+                       isApprovedAccount(request.auth.uid) &&
+                       resource != null &&
+                       (existing().hostUid == request.auth.uid || isAdmin());
+
+      match /participants/{participantUid} {
+        allow get: if isValidId(roomId) &&
+                      isValidId(participantUid) &&
+                      isSignedIn() &&
+                      isApprovedAccount(request.auth.uid) &&
+                      (
+                        request.auth.uid == participantUid ||
+                        (
+                          exists(/databases/$(database)/documents/nobar_rooms/$(roomId)) &&
+                          canReadNobarRoomData(get(/databases/$(database)/documents/nobar_rooms/$(roomId)).data, request.auth.uid)
+                        )
+                      );
+
+        allow list: if isValidId(roomId) &&
+                       isSignedIn() &&
+                       isApprovedAccount(request.auth.uid) &&
+                       exists(/databases/$(database)/documents/nobar_rooms/$(roomId)) &&
+                       canReadNobarRoomData(get(/databases/$(database)/documents/nobar_rooms/$(roomId)).data, request.auth.uid);
+
+        allow create: if isValidId(roomId) &&
+                         isValidId(participantUid) &&
+                         isSignedIn() &&
+                         isApprovedAccount(request.auth.uid) &&
+                         request.auth.uid == participantUid &&
+                         existsAfter(/databases/$(database)/documents/nobar_rooms/$(roomId)) &&
+                         isValidNobarParticipantCreate(
+                           getAfter(/databases/$(database)/documents/nobar_rooms/$(roomId)).data,
+                           incoming(),
+                           participantUid,
+                           request.auth.uid
+                         );
+
+        allow update: if isValidId(roomId) &&
+                         isValidId(participantUid) &&
+                         isSignedIn() &&
+                         isApprovedAccount(request.auth.uid) &&
+                         resource != null &&
+                         incoming().userId == existing().userId &&
+                         incoming().joinedAtMs == existing().joinedAtMs &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         isValidOptionalPhotoUrl(incoming(), 'photoUrl') &&
+                         (
+                           (
+                             request.auth.uid == participantUid &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'muted', 'updatedAt'])
+                           ) || (
+                             exists(/databases/$(database)/documents/nobar_rooms/$(roomId)) &&
+                             get(/databases/$(database)/documents/nobar_rooms/$(roomId)).data.hostUid == request.auth.uid &&
+                             incoming().role in ['HOST', 'CO_HOST', 'MEMBER'] &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['role', 'muted', 'updatedAt'])
+                           )
+                         );
+
+        allow delete: if isValidId(roomId) &&
+                         isValidId(participantUid) &&
+                         isSignedIn() &&
+                         isApprovedAccount(request.auth.uid) &&
+                         (
+                           request.auth.uid == participantUid ||
+                           (
+                             exists(/databases/$(database)/documents/nobar_rooms/$(roomId)) &&
+                             get(/databases/$(database)/documents/nobar_rooms/$(roomId)).data.hostUid == request.auth.uid
+                           ) ||
+                           isAdmin()
+                         );
+      }
+
+      match /messages/{messageId} {
+        allow get, list: if isValidId(roomId) &&
+                            isSignedIn() &&
+                            isApprovedAccount(request.auth.uid) &&
+                            exists(/databases/$(database)/documents/nobar_rooms/$(roomId)) &&
+                            canReadNobarRoomData(get(/databases/$(database)/documents/nobar_rooms/$(roomId)).data, request.auth.uid);
+
+        allow create: if isValidId(roomId) &&
+                         isValidId(messageId) &&
+                         isSignedIn() &&
+                         isApprovedAccount(request.auth.uid) &&
+                         existsAfter(/databases/$(database)/documents/nobar_rooms/$(roomId)) &&
+                         getAfter(/databases/$(database)/documents/nobar_rooms/$(roomId)).data.status == 'LIVE' &&
+                         (
+                           getAfter(/databases/$(database)/documents/nobar_rooms/$(roomId)).data.hostUid == request.auth.uid ||
+                           getAfter(/databases/$(database)/documents/nobar_rooms/$(roomId)).data.get('coHostUid', '') == request.auth.uid ||
+                           (request.auth.uid in getAfter(/databases/$(database)/documents/nobar_rooms/$(roomId)).data.get('participantUids', [])) ||
+                           existsAfter(/databases/$(database)/documents/nobar_rooms/$(roomId)/participants/$(request.auth.uid))
+                         ) &&
+                         incoming().keys().hasAll(['senderUid', 'senderName', 'type', 'text', 'timestampMs', 'createdAt']) &&
+                         incoming().keys().hasOnly(['senderUid', 'senderName', 'senderPhotoUrl', 'type', 'text', 'replyToAuthor', 'replyToExcerpt', 'timestampMs', 'createdAt']) &&
+                         incoming().senderUid == request.auth.uid &&
+                         incoming().senderName is string && incoming().senderName.size() >= 1 && incoming().senderName.size() <= 60 &&
+                         isValidOptionalPhotoUrl(incoming(), 'senderPhotoUrl') &&
+                         incoming().type in ['CHAT', 'REACTION', 'SYSTEM'] &&
+                         incoming().text is string && incoming().text.size() >= 1 && incoming().text.size() <= 400 &&
+                         (!('replyToAuthor' in incoming()) || incoming().replyToAuthor == null || (incoming().replyToAuthor is string && incoming().replyToAuthor.size() <= 60)) &&
+                         (!('replyToExcerpt' in incoming()) || incoming().replyToExcerpt == null || (incoming().replyToExcerpt is string && incoming().replyToExcerpt.size() <= 160)) &&
+                         incoming().timestampMs is int && incoming().timestampMs >= 0 &&
+                         incoming().createdAt is timestamp && incoming().createdAt <= request.time;
+
+        allow update: if false;
+        allow delete: if isValidId(roomId) &&
+                         isValidId(messageId) &&
+                         isSignedIn() &&
+                         isApprovedAccount(request.auth.uid) &&
+                         resource != null &&
+                         (
+                           existing().senderUid == request.auth.uid ||
+                           (
+                             exists(/databases/$(database)/documents/nobar_rooms/$(roomId)) &&
+                             get(/databases/$(database)/documents/nobar_rooms/$(roomId)).data.hostUid == request.auth.uid
+                           ) ||
+                           isAdmin()
+                         );
+      }
+    }
+
+    // Nobar friend invitations keyed as {roomId}__{toUid}
+    match /nobar_invitations/{inviteId} {
+      allow get: if isValidId(inviteId) &&
+                    isSignedIn() &&
+                    isApprovedAccount(request.auth.uid) &&
+                    (
+                      (
+                        resource == null &&
+                        inviteId.split('__').size() == 2
+                      ) || (
+                        resource != null &&
+                        (existing().toUid == request.auth.uid || existing().fromUid == request.auth.uid)
+                      )
+                    );
+
+      allow list: if isSignedIn() &&
+                     isApprovedAccount(request.auth.uid) &&
+                     (resource.data.toUid == request.auth.uid || resource.data.fromUid == request.auth.uid);
+
+      allow create: if isSignedIn() &&
+                       isValidId(inviteId) &&
+                       isApprovedAccount(request.auth.uid) &&
+                       incoming().keys().hasAll(['roomId', 'roomCode', 'roomTitle', 'animeTitle', 'fromUid', 'fromName', 'toUid', 'status', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['roomId', 'roomCode', 'roomTitle', 'animeTitle', 'fromUid', 'fromName', 'toUid', 'status', 'createdAt', 'updatedAt']) &&
+                       isValidId(incoming().roomId) &&
+                       isValidId(incoming().toUid) &&
+                       inviteId == (incoming().roomId + '__' + incoming().toUid) &&
+                       incoming().fromUid == request.auth.uid &&
+                       incoming().toUid != request.auth.uid &&
+                       incoming().roomCode is string && incoming().roomCode.size() >= 4 && incoming().roomCode.size() <= 16 &&
+                       incoming().roomTitle is string && incoming().roomTitle.size() >= 1 && incoming().roomTitle.size() <= 80 &&
+                       incoming().animeTitle is string && incoming().animeTitle.size() >= 1 && incoming().animeTitle.size() <= 300 &&
+                       incoming().fromName is string && incoming().fromName.size() >= 1 && incoming().fromName.size() <= 60 &&
+                       incoming().status == 'PENDING' &&
+                       exists(/databases/$(database)/documents/nobar_rooms/$(incoming().roomId)) &&
+                       canReadNobarRoomData(get(/databases/$(database)/documents/nobar_rooms/$(incoming().roomId)).data, request.auth.uid) &&
+                       exists(/databases/$(database)/documents/public_profiles/$(incoming().toUid)) &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+
+      allow update: if isSignedIn() &&
+                       isValidId(inviteId) &&
+                       isApprovedAccount(request.auth.uid) &&
+                       resource != null &&
+                       incoming().roomId == existing().roomId &&
+                       incoming().fromUid == existing().fromUid &&
+                       incoming().toUid == existing().toUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+                       (
+                         (request.auth.uid == existing().toUid && incoming().status in ['ACCEPTED', 'DECLINED']) ||
+                         (request.auth.uid == existing().fromUid && incoming().status == 'PENDING')
+                       );
+
+      allow delete: if isValidId(inviteId) &&
+                       isSignedIn() &&
+                       isApprovedAccount(request.auth.uid) &&
+                       resource != null &&
+                       (existing().toUid == request.auth.uid || existing().fromUid == request.auth.uid || isAdmin());
+    }
+  }
+}
